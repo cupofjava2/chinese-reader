@@ -13,6 +13,19 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+
+# 臨時診斷用：記低每個語音程序嘅生死，排查「顯示朗讀中但冇聲」。
+# _TTS_LOG = "/tmp/chinese-reader-tts.log"
+
+
+# def _log(msg):
+#     try:
+#         from datetime import datetime
+#         with open(_TTS_LOG, "a") as f:
+#             f.write(f"{datetime.now().strftime('%H:%M:%S.%f')[:-3]} {msg}\n")
+#     except Exception:
+#         pass
 
 # ---------- 共用：子行程管理 ----------
 
@@ -34,10 +47,12 @@ class Engine:
             self._proc = subprocess.Popen(
                 argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
+            # _log(f"SPAWN pid={os.getpid()} argv={argv}")
             return self._proc
 
     def _kill_locked(self):
         if self._proc and self._proc.poll() is None:
+            # _log(f"KILL  pid={os.getpid()} target={self._proc.args}")
             try:
                 self._proc.terminate()
                 self._proc.wait(timeout=1)
@@ -56,7 +71,8 @@ class Engine:
         while True:
             try:
                 proc.wait(timeout=0.05)
-                return
+                # _log(f"EXIT  code={proc.returncode} argv={proc.args}")
+                return proc.returncode
             except subprocess.TimeoutExpired:
                 continue
 
@@ -279,7 +295,9 @@ class EdgeEngine(Engine):
         os.close(fd)
         try:
             try:
+                # _log("EDGE synth start")
                 asyncio.run(synth(path))
+                # _log("EDGE synth done")
             except Exception as exc:
                 # 握手被拒 = 微軟唔認這個 token，通常係 edge-tts 版本過舊
                 if getattr(exc, "status", None) == 403:
@@ -343,12 +361,14 @@ class Speaker:
     def stop(self):
         with self._lock:
             self._gen += 1
+            # _log("STOP requested")
             if self._engine is not None:
                 self._engine.stop()
         return {"ok": True}
 
     def speak(self, text, rate, voice):
         if not text:
+            # _log("SPEAK empty text")
             return {"ok": False, "reason": "empty"}
         with self._lock:
             engine = self._engine
@@ -356,11 +376,16 @@ class Speaker:
                 engine.stop()          # 殺掉上一句，避免疊音
             my_gen = self._gen
         if engine is None:
+            # _log("SPEAK no_engine")
             return {"ok": False, "reason": "no_engine"}
+        # _log(f"SPEAK engine={engine.id} voice={voice!r} rate={rate} text={text[:40]!r}")
         try:
             engine.speak(text, rate, voice)
         except Exception as exc:
+            # _log(f"SPEAK error {exc!r}")
             return {"ok": False, "reason": "error", "detail": str(exc)}
         if self._gen != my_gen:
+            # _log("SPEAK stopped (gen changed)")
             return {"ok": False, "reason": "stopped"}
+        # _log("SPEAK done")
         return {"ok": True}

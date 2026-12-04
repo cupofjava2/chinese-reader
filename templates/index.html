@@ -192,6 +192,9 @@
     <label class="sw" title="貼上文字後立即由第一句開始朗讀">
       <input type="checkbox" id="autoRead"> 自動閱讀
     </label>
+    <label class="sw" title="停手約 0.8 秒後，朗讀新完成嘅句子（未打完嘅尾段唔讀、舊句唔重讀；貼上由「自動閱讀」話事）。用語音輸入時，請先結束語音輸入再按 Enter，否則系統會靜音">
+      <input type="checkbox" id="typeRead"> 輸入即讀
+    </label>
     <div class="spacer"></div>
     <button class="ghost" id="clear">清除</button>
     <button class="primary" id="start">開始閱讀</button>
@@ -246,7 +249,7 @@ const el = {
   prev: $('#prev'), next: $('#next'), playAll: $('#playAll'), stop: $('#stop'),
   menu: $('#menu'), toast: $('#toast'), hint: $('#hint'),
   shadow: $('#shadow'), shadowSecs: $('#shadowSecs'),
-  autoRead: $('#autoRead'),
+  autoRead: $('#autoRead'), typeRead: $('#typeRead'),
 };
 
 let sentences = [];
@@ -256,6 +259,22 @@ let stopRequested = false;
 let chainId = 0;
 let splitGen = 0;
 let convertMode = '';
+
+/* 「輸入即讀」：停手 TYPE_DEBOUNCE_MS 後，只讀新完成嘅句子。
+ * composing 期間（拼音／倉頡未選字）嘅 input 絕對唔可以送去 TTS。
+ * pasteGuardUntil 蓋住貼上後瀏覽器補發嘅 input，令貼上只行一條路徑。 */
+const TYPE_DEBOUNCE_MS = 800;
+/* 組字閒置幾耐就當作「組字已經放棄」。
+ * Safari 切換輸入法時會漏送 compositionend，個 flag 一卡住 true，
+ * 輸入即讀就完全冇聲（貼上模式唔經過呢個 flag，所以照樣正常）。
+ * 唔可以直接喺 keydown 清 flag：萬一 Safari 喺組字途中報真實 keyCode，
+ * 就會變成讀拼音。用「組字活動」嘅最後時間做閒置判斷就安全得多。 */
+const COMPOSE_IDLE_MS = 3000;
+let typeTimer = null;
+let composing = false;
+let composingAt = 0;          // 最後一次組字活動（compositionstart / compositionupdate）嘅時間
+let pasteGuardUntil = 0;
+let typingTailComplete = true;   // 最後一句係咪已收尾（由 /api/split 的 complete 決定）
 
 /* ---------- 偏好設定（存在瀏覽器，下次開啟自動還原） ----------
  * 語音必須「按引擎分開記」：Tingting 在 edge 引擎不存在，
@@ -271,7 +290,7 @@ function savePrefs() {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
 }
 const prefs = Object.assign(
-  { engine: '', voices: {}, fs: 18, shadow: false, shadowSecs: 3, autoRead: false },
+  { engine: '', voices: {}, fs: 18, shadow: false, shadowSecs: 3, autoRead: false, typeRead: false },
   loadPrefs()
 );
 let fs = Math.max(14, Math.min(28, Number(prefs.fs) || 18));
@@ -362,8 +381,12 @@ function paint() {
   });
   el.bar.style.width = (current >= 0 && sentences.length)
     ? ((current + 1) / sentences.length * 100) + '%' : '0%';
+  // 輸入即讀：尾句未收尾係刻意唔讀，喺度講明先唔會似死機咁冇聲
+  const tailNote = (el.typeRead.checked && !el.autoRead.checked
+                    && sentences.length && !typingTailComplete)
+    ? ' · 尾句未完成（唔會讀，按 Enter 即讀）' : '';
   el.count.textContent = sentences.length
-    ? `共 ${sentences.length} 句` + (current >= 0 ? ` · 正在讀第 ${current + 1} 句` : '')
+    ? `共 ${sentences.length} 句` + (current >= 0 ? ` · 正在讀第 ${current + 1} 句` : '') + tailNote
     : '尚未分句';
   el.hint.hidden = !sentences.length;
 }
@@ -407,7 +430,7 @@ async function pauseFor(seconds, index, aborted) {
   return !aborted();
 }
 
-async function playFrom(i) {
+async function playFrom(i, { completeOnly = false } = {}) {
   const my = ++chainId;
   stopRequested = false;
   const aborted = () => stopRequested || my !== chainId;
@@ -416,6 +439,8 @@ async function playFrom(i) {
   try {
     for (let k = i; k < sentences.length; k++) {
       if (aborted()) break;
+      // 輸入即讀：最後一句仲未打完就唔讀（唔好讀半句），等佢完成先
+      if (completeOnly && k === sentences.length - 1 && !typingTailComplete) break;
       setCurrent(k);
       const res = await api('/api/speak', {
         text: sentences[k],
@@ -450,6 +475,7 @@ function clampShadow(v) {
 function shadowSeconds() { return clampShadow(el.shadowSecs.value); }
 
 async function stopNow() {
+  cancelTypeRead();                // Esc／停止／清除都唔應該再彈出待讀句子
   stopRequested = true;
   chainId++;                       // 中止所有進行中的連續朗讀鏈
   await api('/api/stop', {});
@@ -467,11 +493,36 @@ async function speakOne(i) {
 /* ---------- 事件 ---------- */
 /* 「開始閱讀」與「自動閱讀」共用同一條分句路徑：
  * 這樣繁簡轉換、XSS 安全的 textContent 渲染、清除時作廢在途回應都只有一份。 */
-async function startReading({ autoplay = false } = {}) {
+async function startReading({ autoplay = false, typed = false, forceTail = false } = {}) {
   const gen = ++splitGen;
+  const prev = sentences;
   const data = await api('/api/split', { text: el.src.value, convert: convertMode || null });
   if (gen !== splitGen) return;      // 期間已按「清除」→ 丟棄回應，不要覆蓋清空後的狀態
-  sentences = data.sentences;
+  if (typed && (!el.typeRead.checked || composing)) return;   // 等待期間已關閉／開始組字
+  const next = data.sentences;
+  typingTailComplete = !!data.complete;
+
+  if (typed) {
+    // 輸入即讀：由第一個改動位開始；Enter 確認（forceTail）連未收尾嘅尾句都讀
+    let from = firstChanged(prev, next);
+    for (let i = from; i < Math.max(prev.length, next.length); i++) readSet.delete(i);
+    sentences = next;
+    render();
+    controls();
+    if (current >= 0) return;        // 朗讀中：唔斬斷當前句，現有鏈會自然接住新句
+    const end = (typingTailComplete || forceTail) ? next.length - 1 : next.length - 2;
+    // Enter 確認：就算文字冇變（例如只加咗換行）都要讀未讀嘅尾句
+    if (forceTail && from >= next.length) {
+      const last = next.length - 1;
+      if (last < 0 || readSet.has(last)) return;
+      from = last;
+    }
+    if (!next.length || end < from) return;   // 新內容仲未成句：等佢打完先
+    playFrom(from, { completeOnly: !forceTail });
+    return;
+  }
+
+  sentences = next;
   readSet.clear();
   current = -1;
   render();
@@ -481,7 +532,47 @@ async function startReading({ autoplay = false } = {}) {
   if (autoplay) playFrom(0);
 }
 
-el.start.addEventListener('click', () => startReading());
+/* 第一個唔同嘅句子索引；純追加＝舊句數。完全一樣就回傳長度（即「冇新句」）。 */
+function firstChanged(prev, next) {
+  const n = Math.max(prev.length, next.length);
+  for (let i = 0; i < n; i++) if (prev[i] !== next[i]) return i;
+  return n;
+}
+
+/* 貼上（未開自動閱讀）／開啟「輸入即讀」時：只建立分句基線，唔出聲、唔打斷朗讀。 */
+async function seedSentences() {
+  const gen = ++splitGen;
+  const data = await api('/api/split', { text: el.src.value, convert: convertMode || null });
+  if (gen !== splitGen) return;
+  sentences = data.sentences;
+  typingTailComplete = !!data.complete;
+  readSet.clear();
+  render();
+  controls();
+}
+
+/* 輸入即讀嘅 debounce 調度。composing（輸入法組字）同貼上守衛期內唔排讀；
+ * 守衛期未完就等佢完，唔會漏讀守衛期內打嘅字。 */
+function cancelTypeRead() {
+  if (typeTimer !== null) { clearTimeout(typeTimer); typeTimer = null; }
+}
+
+function runTypeRead(forceTail = false) {
+  cancelTypeRead();                 // 直接呼叫（Enter）時，唔好留住 input 排落嘅 timer
+  if (!el.typeRead.checked || composing) return;
+  const wait = pasteGuardUntil - Date.now();
+  if (wait > 0) { typeTimer = setTimeout(() => runTypeRead(forceTail), wait + 30); return; }
+  if (!el.src.value.trim()) return;
+  startReading({ typed: true, forceTail });
+}
+
+function scheduleTypeRead() {
+  cancelTypeRead();
+  if (!el.typeRead.checked || composing) return;
+  typeTimer = setTimeout(runTypeRead, TYPE_DEBOUNCE_MS);
+}
+
+el.start.addEventListener('click', () => { cancelTypeRead(); return startReading(); });
 
 el.clear.addEventListener('click', () => {
   splitGen++;                        // 作廢任何在途的 /api/split
@@ -496,7 +587,7 @@ el.conv.addEventListener('click', async e => {
   if (!b) return;
   [...el.conv.children].forEach(x => x.setAttribute('aria-pressed', String(x === b)));
   convertMode = b.dataset.v;
-  if (el.src.value.trim()) startReading();
+  if (el.src.value.trim()) { cancelTypeRead(); startReading(); }
 });
 
 el.list.addEventListener('click', e => {
@@ -554,16 +645,57 @@ function setFs(v) {
 el.fsDown.addEventListener('click', () => setFs(fs - 1));
 el.fsUp.addEventListener('click', () => setFs(fs + 1));
 
-el.src.addEventListener('input', () => { el.start.disabled = !el.src.value.trim(); });
+el.src.addEventListener('input', (e) => {
+  el.start.disabled = !el.src.value.trim();
+  // 輸入法組字途中嘅 input 唔可以送去 TTS（會讀拼音字母）；等 compositionend 再排
+  if (composing || e.isComposing) return;
+  scheduleTypeRead();
+});
+el.src.addEventListener('compositionstart', () => {
+  composing = true; composingAt = Date.now(); cancelTypeRead();
+});
+el.src.addEventListener('compositionupdate', () => { composingAt = Date.now(); });
+/* Safari 會先送 compositionend，之後先送嗰個「確認 Enter」（keyCode 13、isComposing false），
+ * 所以唔可以喺呢度即刻清 flag：用 setTimeout(0) 清，令同一個 Enter 唔會被當成明確確認。
+ * 同一個 setTimeout 順便排讀——Firefox 係 compositionend 之後先送 input，唔排就會漏讀。 */
+el.src.addEventListener('compositionend', () => {
+  setTimeout(() => { composing = false; scheduleTypeRead(); }, 0);
+});
+/* Safari 喺切換輸入法／離開欄位時會漏送 compositionend，個 flag 一旦卡住 true，
+ * 輸入即讀就會完全冇聲（貼上模式唔經過呢個 flag，所以照樣正常）。
+ * 所以 blur 要令 flag 复位，唔好要靠 reload 先救得返。 */
+el.src.addEventListener('blur', () => { composing = false; });
 
-/* 自動閱讀：貼上就讀。用貼上「之後」的 textarea 值，而不是 clipboardData
- * （Safari 有時 clipboardData 是空的）；不 preventDefault，貼上照常發生。 */
+/* Enter＝明確確認：唔係組字中嘅 Enter 即刻讀尾句（未加句號都照讀），
+ * 唔使等 800ms debounce。等瀏覽器寫入換行（或輸入法 commit）之後才讀。
+ * 組字中嘅 Enter 係揀字，唔可以當確認，所以 isComposing／229 要跳過。 */
+el.src.addEventListener('keydown', e => {
+  // 組字活動停咗 COMPOSE_IDLE_MS 以上 → 當作組字已經被放棄（Safari 漏送 compositionend），
+  // 清返個 flag，輸入即讀先會復活。組字仍在進行時唔會觸發。
+  if (composing && Date.now() - composingAt > COMPOSE_IDLE_MS) composing = false;
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || composing) return;
+  if (!el.typeRead.checked) return;
+  cancelTypeRead();
+  setTimeout(async () => {
+    if (current >= 0) await stopNow();   // 確認優先過舊朗讀，唔排隊等
+    runTypeRead(true);
+  }, 0);
+});
+
+/* 自動閱讀（貼上即讀）與輸入即讀喺貼上時只可以行一條路徑：
+ * 貼上一律由「自動閱讀」話事；只開「輸入即讀」時，貼上只建立基線、唔出聲。
+ * pasteGuardUntil 蓋住瀏覽器隨後補發嘅 input（各瀏覽器 event ordering 唔一致）。 */
 el.src.addEventListener('paste', () => {
-  if (!el.autoRead.checked) return;
+  cancelTypeRead();
+  pasteGuardUntil = Date.now() + 300;
   setTimeout(async () => {
     if (!el.src.value.trim()) return;          // 空白貼上：不動，也不打斷正在播的
-    await stopNow();                           // 舊的立即靜音，避免疊音
-    startReading({ autoplay: true });
+    if (el.autoRead.checked) {
+      await stopNow();                         // 舊的立即靜音，避免疊音
+      startReading({ autoplay: true });
+    } else if (el.typeRead.checked) {
+      seedSentences();                         // 只分句做基線，之後打字只讀新輸入
+    }
   }, 0);
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') stopNow(); });
@@ -587,6 +719,14 @@ el.autoRead.addEventListener('change', () => {
   prefs.autoRead = el.autoRead.checked;
   savePrefs();
 });
+el.typeRead.addEventListener('change', () => {
+  prefs.typeRead = el.typeRead.checked;
+  savePrefs();
+  cancelTypeRead();
+  composing = false;           // 開關本身都係一個「重新開始」嘅訊號
+  // 開啟嗰刻建立基線：由呢刻之後新輸入／改動嘅完整句先會讀，唔會一開就讀晒舊內容
+  if (el.typeRead.checked && el.src.value.trim()) seedSentences();
+});
 el.shadowSecs.addEventListener('change', () => {
   prefs.shadowSecs = shadowSeconds();
   savePrefs();
@@ -607,6 +747,7 @@ if (prefs.engine) {
 prefs.engine = el.engine.value;
 el.shadow.checked = !!prefs.shadow;
 el.autoRead.checked = !!prefs.autoRead;
+el.typeRead.checked = !!prefs.typeRead;
 el.shadowSecs.value = clampShadow(prefs.shadowSecs);   // 還原存檔值，不是 DOM 預設值
 prefs.shadowSecs = clampShadow(prefs.shadowSecs);
 savePrefs();
