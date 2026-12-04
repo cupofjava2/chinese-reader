@@ -20,6 +20,10 @@ LEAD_STRIP = "".join(TRAIL) + "、，,～~"
 
 ELLIPSIS = "…"
 
+# 尾隨雜訊：零寬空格／連接符／BOM。str.isspace() 唔會當佢哋係空白，
+# 但佢哋出現喺句號後面時，唔應該影響「已收尾」判斷。
+TAIL_JUNK = "\u200b\u200c\u200d\ufeff"
+
 CJK = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 HAS_CONTENT = re.compile(r"[㐀-䶿一-鿿豈-﫿A-Za-z0-9]")
 
@@ -32,6 +36,31 @@ def _flush(buf, out):
     if not s or not HAS_CONTENT.search(s):
         return
     out.append(s)
+
+
+def ends_at_boundary(text):
+    """text 是否停在句子邊界（最後一句已經完整，可以朗讀）。
+
+    同 split_sentences 共用同一組標點常數，避免前後端各抄一套規則。
+    末尾換行本身就係邊界；打到一半嘅尾段（「今天天氣」）回傳 False。
+    尾隨空白要當透明：中文輸入法會加全形空格（U+3000），部分編輯器會加
+    NBSP／零寬空格，唔剝走就會令「已經有句號」嘅文字永遠被當成未完成。
+    """
+    tail = text
+    saw_newline = False
+    while tail and (tail[-1].isspace() or tail[-1] in TAIL_JUNK):
+        if tail[-1] == "\n":
+            saw_newline = True
+        tail = tail[:-1]
+    if not tail:
+        return False
+    if saw_newline:
+        return True
+    while tail and tail[-1] in TRAIL:
+        tail = tail[:-1]
+    if not tail:
+        return False
+    return tail[-1] in SENT_END or tail[-1] in (".", ELLIPSIS)
 
 
 def split_sentences(text):

@@ -47,7 +47,7 @@ speaker = tts.Speaker()
 def index():
     engines = tts.engine_list()
     default_engine = tts.DEFAULT_ENGINE
-    return render_template(
+    html = render_template(
         "index.html",
         engine_options=[
             {"value": e["id"], "label": e["label"], "selected": e["id"] == default_engine,
@@ -56,6 +56,9 @@ def index():
         ],
         opencc_available=bool(_CC),
     )
+    # 前端 JS 同 HTML 一齊喺呢一頁：唔可以快取，否則 restart server 後
+    # 舊 tab 會繼續行舊 JS（曾令「輸入即讀」睇落完全冇反應）。
+    return html, {"Cache-Control": "no-store"}
 
 
 @app.get("/api/engines")
@@ -77,14 +80,20 @@ def api_voices():
 
 @app.post("/api/split")
 def api_split():
-    from splitter import split_sentences
+    from splitter import ends_at_boundary, split_sentences
 
     data = request.get_json(silent=True) or {}
     text = data.get("text", "")
     mode = data.get("convert")  # "s2t" | "t2s" | None
     if mode:
         text = convert(text, mode)
-    return jsonify({"sentences": split_sentences(text)})
+    return jsonify(
+        {
+            "sentences": split_sentences(text),
+            # 最後一句係咪已完整收尾：前端「輸入即讀」靠呢個位唔讀半句
+            "complete": ends_at_boundary(text),
+        }
+    )
 
 
 @app.post("/api/speak")

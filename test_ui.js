@@ -53,7 +53,6 @@ class El {
     this.children = [child];
   }
   get innerHTML() { return this._html; }
-  addEventListener(ev, fn) { this._h[ev] = fn; }
   appendChild(c) { this.children.push(c); return c; }
   querySelector(s) {
     if (s.startsWith('.')) {
@@ -67,6 +66,10 @@ class El {
   }
   scrollIntoView() {}
   closest() { return this; }
+  // 真實瀏覽器一定會傳 event 俾 listener；shim 補返同樣行為（之前淨係記低 fn）
+  addEventListener(ev, fn) {
+    this._h[ev] = (e) => fn(e || { type: ev, isComposing: false, key: '', keyCode: 0 });
+  }
 }
 const registry = {};
 // 避免 El 建構子遞迴建立 parentElement
@@ -388,6 +391,152 @@ async function loadScript() {
   new Function(js)();
   await new Promise(r => setTimeout(r, 60));
   check('重新載入後還原自動閱讀開關', registry['#autoRead'].checked === true);
+
+  /* ---------- 輸入即讀：停手後只讀新完成句 ---------- */
+  const typedSpoke = [];
+  const typedWait = ms => new Promise(r => setTimeout(r, ms));
+  const mockSplit = text => {
+    const parts = text.split('。');
+    const sentences = parts.slice(0, -1).map(s => s.trim()).filter(Boolean).map(s => s + '。');
+    if (parts[parts.length - 1].trim()) sentences.push(parts[parts.length - 1].trim());
+    return { sentences, complete: text.trim().endsWith('。') };
+  };
+  global.fetch = async (p, opt) => {
+    if (p === '/api/voices') {
+      const e = new URL(p, 'http://x').searchParams.get('engine');
+      return { json: async () => ({ voices: VOICE_LISTS[e] || [] }) };
+    }
+    if (p === '/api/split') {
+      return { json: async () => mockSplit(JSON.parse(opt.body).text) };
+    }
+    if (p === '/api/speak') {
+      typedSpoke.push(JSON.parse(opt.body).text);
+      return { json: async () => ({ ok: true }) };
+    }
+    return { json: async () => ({ ok: true }) };
+  };
+  const typeInto = async (value, ms = 900) => {
+    registry['#src'].value = value;
+    registry['#src']._h.input();
+    await typedWait(ms);
+  };
+
+  // 關閉時：打字完全唔會分句或朗讀（維持原本行為）
+  registry['#shadow'].checked = false;        // 免跟讀停頓拖慢朗讀測試
+  registry['#autoRead'].checked = false;
+  registry['#autoRead']._h.change();
+  registry['#typeRead'].checked = false;
+  registry['#typeRead']._h.change();
+  await typeInto('甲。');
+  check('輸入即讀關閉時，打字不會朗讀', typedSpoke.length === 0, `讀了 ${typedSpoke.length} 句`);
+
+  // 開啟時：只建立基線，唔會讀輸入框舊有內容
+  registry['#typeRead'].checked = true;
+  registry['#typeRead']._h.change();
+  await typedWait(100);
+  check('開啟輸入即讀只建立基線、不會朗讀舊內容',
+    typedSpoke.length === 0 && registry['#count'].textContent.includes('共 1 句'),
+    `${JSON.stringify(typedSpoke)} / ${registry['#count'].textContent}`);
+
+  // 未打完嘅尾段唔讀；打完句號只讀新句
+  await typeInto('甲。乙');
+  check('未打完嘅尾段不會朗讀', typedSpoke.length === 0, JSON.stringify(typedSpoke));
+  await typeInto('甲。乙。');
+  check('打完句號只讀新完成嘅句', typedSpoke.join('|') === '乙。', JSON.stringify(typedSpoke));
+
+  typedSpoke.length = 0;
+  await typeInto('甲。乙。丙。');
+  check('再打一句只讀該句、不重讀舊句', typedSpoke.join('|') === '丙。',
+    JSON.stringify(typedSpoke));
+
+  // 輸入法組字：composition 期間唔可以送去 TTS
+  typedSpoke.length = 0;
+  registry['#src'].value = '甲。乙。丙。丁';       // 模擬組字中嘅 buffer
+  registry['#src']._h.compositionstart();
+  registry['#src']._h.input();
+  await typedWait(900);
+  check('輸入法組字期間不會朗讀', typedSpoke.length === 0, JSON.stringify(typedSpoke));
+  registry['#src'].value = '甲。乙。丙。丁。';
+  registry['#src']._h.compositionend();
+  registry['#src']._h.input();
+  await typedWait(900);
+  check('組字完成後只讀新完成嘅句', typedSpoke.join('|') === '丁。', JSON.stringify(typedSpoke));
+
+  // Safari 漏送 compositionend（切換輸入法／離開欄位）→ 組字 flag 卡住 true，
+  // 輸入即讀會完全冇聲；blur 或普通按鍵都要令佢自己復原
+  typedSpoke.length = 0;
+  registry['#src']._h.compositionstart();          // 開始組字，之後唔送 compositionend
+  registry['#src'].value = '甲。乙。丙。丁。戊';
+  registry['#src']._h.input();
+  await typedWait(900);
+  check('組字卡住時不會朗讀', typedSpoke.length === 0, JSON.stringify(typedSpoke));
+  registry['#src']._h.blur();                      // 離開欄位 → flag 复位
+  registry['#src'].value = '甲。乙。丙。丁。戊。';
+  registry['#src']._h.input();
+  await typedWait(900);
+  check('compositionend 漏送時，blur 後仍然讀到新句', typedSpoke.join('|') === '戊。',
+    JSON.stringify(typedSpoke));
+
+  typedSpoke.length = 0;
+  registry['#src']._h.compositionstart();          // 又一次漏送 compositionend
+  registry['#src'].value = '甲。乙。丙。丁。戊。己';
+  registry['#src']._h.input();
+  await typedWait(900);
+  check('組字又卡住時不會朗讀', typedSpoke.length === 0, JSON.stringify(typedSpoke));
+  await typedWait(3200);                           // 組字活動閒置超過 COMPOSE_IDLE_MS
+  registry['#src']._h.keydown({ key: '己', isComposing: false, keyCode: 61 });
+  registry['#src'].value = '甲。乙。丙。丁。戊。己。';
+  registry['#src']._h.input();
+  await typedWait(900);
+  check('compositionend 漏送時，閒置後普通按鍵令組字狀態復原', typedSpoke.join('|') === '己。',
+    JSON.stringify(typedSpoke));
+
+  // Enter＝明確確認：未加句號都要即刻讀尾句
+  typedSpoke.length = 0;
+  await typeInto('未完成嘅句');
+  check('未加句號嘅尾句唔會自動讀', typedSpoke.length === 0, JSON.stringify(typedSpoke));
+  registry['#src'].value = '未完成嘅句\n';        // 模擬 Enter 插入換行
+  registry['#src']._h.keydown({ key: 'Enter', isComposing: false, keyCode: 13 });
+  registry['#src']._h.input();
+  await typedWait(250);
+  check('Enter 確認會讀未收尾嘅尾句', typedSpoke.join('|') === '未完成嘅句',
+    JSON.stringify(typedSpoke));
+
+  // 組字中嘅 Enter 係揀字，唔應該當確認
+  typedSpoke.length = 0;
+  registry['#src'].value = '甲。乙。丙。丁。戊';
+  registry['#src']._h.keydown({ key: 'Enter', isComposing: true, keyCode: 229 });
+  await typedWait(200);
+  check('輸入法揀字嘅 Enter 不會觸發朗讀', typedSpoke.length === 0, JSON.stringify(typedSpoke));
+
+  // 只開輸入即讀：貼上只做基線，唔出聲
+  typedSpoke.length = 0;
+  registry['#src'].value = '戊。己。';
+  registry['#src']._h.paste({});
+  registry['#src']._h.input();                    // 模擬瀏覽器貼上後補發 input
+  await typedWait(1100);
+  check('只開輸入即讀時，貼上不會朗讀', typedSpoke.length === 0, JSON.stringify(typedSpoke));
+  check('只開輸入即讀時，貼上仍會分句做基線',
+    registry['#count'].textContent.includes('共 2 句'), registry['#count'].textContent);
+
+  // 兩個都開：貼上只行「自動閱讀」一次，唔會雙讀
+  typedSpoke.length = 0;
+  registry['#autoRead'].checked = true;
+  registry['#autoRead']._h.change();
+  registry['#src'].value = '庚。辛。';
+  registry['#src']._h.paste({});
+  registry['#src']._h.input();
+  await typedWait(1200);
+  check('自動閱讀＋輸入即讀同時開啟時，貼上只讀一次',
+    typedSpoke.join('|') === '庚。|辛。', JSON.stringify(typedSpoke));
+
+  const savedType = JSON.parse(global.localStorage.getItem('chinese-reader:prefs'));
+  check('輸入即讀開關有寫入 localStorage', savedType.typeRead === true, JSON.stringify(savedType));
+
+  registry['#typeRead'].checked = false;
+  new Function(js)();
+  await typedWait(80);
+  check('重新載入後還原輸入即讀開關', registry['#typeRead'].checked === true);
 
   console.log(`\n${pass}/${pass + fail} 通過`);
   process.exit(fail ? 1 : 0);

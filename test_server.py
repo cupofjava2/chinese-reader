@@ -84,6 +84,10 @@ check("混合文本拆句", len(s) == 5, f"{len(s)} 句 → {s}")
 check("收尾引號黏合", s[0] == "「你好。」", repr(s[0]))
 check("小數點未誤切", s[1] == "圓周率是 3.14。", repr(s[1]))
 
+# 「輸入即讀」靠 complete 判斷最後一句要唔要讀
+check("完整句回報 complete", call("/api/split", {"text": "他走了。"})["complete"] is True)
+check("未完成句回報 complete=False", call("/api/split", {"text": "他走了"})["complete"] is False)
+
 # --- 3. 繁簡轉換 ------------------------------------------------------
 simp = call("/api/split", {"text": "这个苹果很甜。", "convert": "s2t"})["sentences"]
 check("簡→繁轉換", simp == ["這個蘋果很甜。"], str(simp))
@@ -136,9 +140,11 @@ import tempfile
 
 with urllib.request.urlopen(BASE + "/", timeout=10) as r:
     page = r.read().decode()
+    page_cache = r.headers.get("Cache-Control", "")
 
 check("頁面無殘留模板變數", "{{" not in page and "{%" not in page)
 check("頁面無未渲染的 Jinja 敘述", "selectattr" not in page)
+check("首頁禁止快取（避免載到舊 JS）", "no-store" in page_cache, page_cache or "（沒有 Cache-Control）")
 
 script = re.search(r"<script>(.*?)</script>", page, re.S)
 check("頁面含 script 區塊", script is not None)
